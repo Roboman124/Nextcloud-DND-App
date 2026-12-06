@@ -4,6 +4,26 @@ All notable changes to Grimoire are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and the project aims to follow
 semantic versioning.
 
+## [0.8.5] - 2026-12-06
+
+### Added
+- **Duplicate tokens.** Select a token in any room and hit the new ⧉ button in
+  the token bar, or copy it (Ctrl/Cmd+C) and paste (Ctrl/Cmd+V) as many times
+  as you like. Copies keep the look and label, get a fresh id, and are owned
+  by whoever made them (gated by the campaign's token create permission).
+  Copies cascade one grid square at a time — skipping squares that already
+  hold a token and wrapping to the next row — so a dozen identical monsters
+  lay out instead of stacking.
+
+### Fixed
+- **Token size changed after a reload.** Token size is a grid multiplier, and
+  hydrated scenes applied the saved grid config *after* creating every token,
+  re-rendering them at the default 70px grid in any scene with a custom grid
+  size. The grid config now loads first, before maps and tokens.
+- **2D tokens had no size controls.** The selected-token bar now exists in 2D
+  rooms too: Size − and + rebuild the token at the new grid-scaled size
+  (min 0.5, max 6 grid squares), and the size persists with the scene.
+
 ## [0.8.4] - 2026-11-20
 
 Multiplayer hardening from a bug hunt across two accounts on a live Nextcloud

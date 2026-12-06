@@ -115,6 +115,21 @@
         <button :disabled="!canEditToken" @click="scaleSelected(-0.25)" title="Smaller">−</button>
         <button :disabled="!canEditToken" @click="scaleSelected(0.25)" title="Bigger">+</button>
         <span class="opt-sep" />
+        <button :disabled="!canDuplicateToken" @click="duplicateSelected" title="Duplicate this token">⧉</button>
+        <button :disabled="!canDeleteToken" class="danger" @click="deleteSelected" title="Delete this token">🗑</button>
+        <button @click="clearSelection" title="Deselect">✕</button>
+      </div>
+
+      <!-- Selected token (2D): size in grid squares with − and +, duplicate,
+           delete. Size is a grid multiplier, so it follows the scene's grid. -->
+      <div v-if="mode === '2d' && selectedToken" class="tool-options token-options">
+        <span class="opt-label">{{ selectedToken.label || 'Token' }}</span>
+        <span class="opt-sep" />
+        <span class="opt-label">Size</span>
+        <button :disabled="!canEditToken" @click="resizeSelected(-1)" title="Smaller">−</button>
+        <button :disabled="!canEditToken" @click="resizeSelected(1)" title="Bigger">+</button>
+        <span class="opt-sep" />
+        <button :disabled="!canDuplicateToken" @click="duplicateSelected" title="Duplicate this token">⧉</button>
         <button :disabled="!canDeleteToken" class="danger" @click="deleteSelected" title="Delete this token">🗑</button>
         <button @click="clearSelection" title="Deselect">✕</button>
       </div>
@@ -268,9 +283,20 @@ export default {
       if (p.ownerOnly && t.owner !== this.userId) return false;
       return true;
     },
+    /** A duplicate is a new token: it needs the layer's create permission. */
+    canDuplicateToken() {
+      if (!this.selectedToken) return false;
+      if (this.role === 'gm') return true;
+      const p = this.permissions?.tokens || {};
+      return p.create !== false;
+    },
   },
   async mounted() {
     this.userId = loadState('grimoire', 'userId', 'anon');
+    // Token copy/paste state (non-reactive): the clipboard holds the copied
+    // token's data; copies land on the first free grid square to the right.
+    this._clipboard = null;
+    window.addEventListener('keydown', this.onKeydown);
     const { data } = await axios.get(generateUrl(`/apps/grimoire/api/scenes/${this.sceneId}`));
     this.scene = data;
     this.mode = data.mode || '2d';
@@ -335,6 +361,7 @@ export default {
     this.sync?.disconnect();
     cancelAnimationFrame(this._raf);
     window.removeEventListener('resize', this.resize);
+    window.removeEventListener('keydown', this.onKeydown);
   },
   methods: {
     icon(id) {
@@ -367,6 +394,14 @@ export default {
       // carry only what changed here (see lib/docDiff.js).
       this._baseDoc = cloneDoc(doc);
       if (this.mode === '2d') {
+        // The scene's grid must be in effect BEFORE any token hydrates: token
+        // size is a grid multiplier, so tokens created before the saved grid
+        // config loads render at the default 70 px — which made a scene's
+        // tokens change size between creation and a later reload.
+        if (doc.gridConfig) {
+          this.gridConfig = doc.gridConfig;
+          this.scene2d.setGridConfig?.(doc.gridConfig);
+        }
         if (doc.mapUrl) this._loadMap(doc.mapUrl);
         // Additional maps (multi-floor): reload each beyond the first.
         for (const m of (doc.maps || []).slice(1)) {
@@ -388,10 +423,6 @@ export default {
         }
         this.projectRichTexts();
         for (const ms of doc.measurements || []) this.scene2d.applyMeasurement?.(ms);
-        if (doc.gridConfig) {
-          this.gridConfig = doc.gridConfig;
-          this.scene2d.setGridConfig?.(doc.gridConfig);
-        }
       } else {
         if (doc.mapUrl) this._loadMap(doc.mapUrl);
         for (const t of doc.tokens || []) this.scene3d.upsertToken(this._migrateToken(t));
@@ -752,6 +783,79 @@ export default {
       this.selectedTokenId = null;
       this.engine?.setSelectedToken?.(null);
     },
+
+    /** 2D size edits — the token bar's − and +. Size is a grid multiplier; the
+     * adapter rebuilds the shape at the new grid-scaled dimensions. */
+    resizeSelected(step) {
+      const t = this._liveSelected();
+      if (!t) return;
+      const size = Math.min(6, Math.max(0.5, (t.size || 1) + step));
+      this._applyTokenEdit({ ...t, size });
+    },
+
+    /** Duplicate the selected token on the table (bar button and Ctrl/Cmd+C,
+     * Ctrl/Cmd+V). Copies cascade one grid square per paste so a dozen copies
+     * of the same token don't all land in one pile; each copy keeps the
+     * original's look and label and is owned by its creator. */
+    duplicateSelected() {
+      const t = this._liveSelected();
+      if (!t) return;
+      this._clipboard = { ...t };
+      this._spawnCopy(t);
+    },
+    copySelected() {
+      const t = this._liveSelected();
+      if (!t) return;
+      this._clipboard = { ...t };
+    },
+    pasteFromClipboard() {
+      if (this._clipboard) this._spawnCopy(this._clipboard);
+    },
+    _spawnCopy(src) {
+      if (!src) return null;
+      const owner = this.userId;
+      const id = `tok_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+      // Copies cascade to the right of the source, one grid square per copy,
+      // and skip squares that already hold a token so a run of pastes spreads
+      // into free space (and into the next row after a full row) instead of
+      // piling up.
+      const g = this.mode === '2d' ? (this.scene2d?.gridSize || 70) : 1;
+      const sc = Math.round((src.x || 0) / g);
+      const sr = this.mode === '2d' ? Math.round((src.y || 0) / g) : Math.round((src.z || 0) / g);
+      const occupied = (col, row) => {
+        for (const e of this.engine?.tokens?.values() || []) {
+          const c = Math.round((e.data?.x ?? 0) / g);
+          const r = this.mode === '2d' ? Math.round((e.data?.y ?? 0) / g) : Math.round((e.data?.z ?? 0) / g);
+          if (c === sc + col && r === sr + row) return true;
+        }
+        return false;
+      };
+      let col = 1; let guard = 0;
+      while (occupied(col, Math.floor((col - 1) / 7)) && guard++ < 28) col++;
+      const row = Math.floor((col - 1) / 7);
+      const copy = this.mode === '2d'
+        ? { ...src, id, owner, x: (src.x || 0) + g * col, y: (src.y || 0) + g * row }
+        : { ...src, id, owner, x: (src.x || 0) + col, z: (src.z || 0) + row };
+      this.engine.upsertToken(copy);
+      this.sync?.send({ type: 'token:upsert', payload: copy });
+      return copy;
+    },
+    /** Ctrl/Cmd+C copies the selected token, Ctrl/Cmd+V pastes a duplicate. */
+    onKeydown(e) {
+      const key = (e.key || '').toLowerCase();
+      if (!e.ctrlKey && !e.metaKey) return;
+      const el = document.activeElement;
+      const typing = el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
+      if (typing) return;
+      if (key === 'c' && this.selectedToken) {
+        this.copySelected();
+        e.preventDefault();
+      } else if (key === 'v' && this._clipboard && this.canDuplicateToken) {
+        this._spawnCopy(this._clipboard);
+        e.preventDefault();
+      }
+    },
+
 
     toggleSnap() {
       this.snapEnabled = !this.snapEnabled;

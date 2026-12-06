@@ -228,8 +228,16 @@ export class Scene2D {
   /** token = {id, url?, color?, x, y, size, label}. */
   async upsertToken(token) {
     const { Konva } = this;
-    let entry = this.tokens.get(token.id);
     const size = (token.size || 1) * this.gridSize;
+    let entry = this.tokens.get(token.id);
+    if (entry && (entry.data?.size || 1) !== (token.size || 1)) {
+      // Token size changed: the shapes carry their pixel dimensions, so the
+      // whole group is rebuilt. (Size is a grid multiplier — saved as such and
+      // applied at hydrate against the scene's grid config.)
+      entry.group.destroy();
+      this.tokens.delete(token.id);
+      entry = null;
+    }
     if (!entry) {
       const group = new Konva.Group({ x: token.x, y: token.y, draggable: true, id: token.id });
       let shape;
